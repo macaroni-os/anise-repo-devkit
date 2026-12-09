@@ -134,6 +134,8 @@ func NewPkgsCommand() *cobra.Command {
 				fmt.Println("Error on initialize repo list: " + err.Error())
 				os.Exit(1)
 			}
+			repoList.TemplatesDirs, _ = cmd.Flags().GetStringArray("templates-dir")
+			repoList.DefaultValues, _ = cmd.Flags().GetStringArray("default-values")
 
 			// Loading tree in memory
 			err = repoList.LoadTrees(treePath)
@@ -259,7 +261,11 @@ func NewPkgsCommand() *cobra.Command {
 	flags.Bool("build-ordered", false,
 		"Show list of missing packages with a build order. To use with --missings.")
 	flags.Bool("build-ordered-with-resolve", false,
-		"Sort packages for dependencies selected for elaboration. To use with --build-ordered.")
+		"Resolve build dependencies to sort missing packages. To use with --build-ordered.")
+	flags.StringArray("templates-dir", []string{},
+		"Set template directories for rendering build recipes.")
+	flags.StringArray("default-values", []string{},
+		"Set default values files for rendering build recipes.")
 	flags.Bool("json", false, "Show packages in JSON format.")
 	flags.Int32P("limit", "l", 0, "Limit number of packages returned. 0 means no limit.")
 	flags.StringArrayP("filter", "f", []string{},

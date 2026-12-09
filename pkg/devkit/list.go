@@ -6,7 +6,8 @@ package devkit
 
 import (
 	"fmt"
-	"time"
+	"path/filepath"
+	"sort"
 
 	"github.com/geaaru/pkgs-checker/pkg/gentoo"
 	specs "github.com/macaroni-os/anise-repo-devkit/pkg/specs"
@@ -15,11 +16,14 @@ import (
 	anise_config "github.com/macaroni-os/anise/pkg/config"
 	. "github.com/macaroni-os/anise/pkg/logger"
 	anise_pkg "github.com/macaroni-os/anise/pkg/package"
-	pkg "github.com/macaroni-os/anise/pkg/package"
+	anise_render "github.com/macaroni-os/anise/pkg/v2/render"
 )
 
 type RepoList struct {
 	*RepoKnife
+
+	TemplatesDirs []string
+	DefaultValues []string
 }
 
 func NewRepoList(s *specs.AniseRDConfig,
@@ -89,7 +93,7 @@ func (c *RepoList) ListPkgsMissing() ([]*anise_pkg.DefaultPackage, error) {
 					selector := &anise_pkg.DefaultPackage{
 						Name:     gpkg.Name,
 						Category: gpkg.Category,
-						Version:  gpkg.Version,
+						Version:  versions[idx].Version,
 					}
 					pack, err := s.ResolvePackage(selector)
 					if err != nil {
@@ -116,322 +120,54 @@ func (c *RepoList) ListPkgsMissing() ([]*anise_pkg.DefaultPackage, error) {
 	return ans, nil
 }
 
-func (c *RepoList) sortPkgsThinArr4Availables(refarr *[]*pkg.PackageThin) error {
-
-	ans := []*pkg.PackageThin{}
-	pinject := make(map[string]bool, 0)
-	queue := make(map[string]*pkg.PackageThin, 0)
-
-	mapPkgs := make(map[string]bool, 0)
-
-	// Setup mapPkgs with the PackageName as key
-	for _, p := range *refarr {
-		mapPkgs[p.PackageName()] = true
-	}
-
-	anise_pkg.SortPackageThinList4Requires(refarr)
-
-	start := time.Now()
-	for _, p := range *refarr {
-
-		injected := false
-
-		if !p.HasRequires() {
-			ans = append(ans, p)
-			pinject[p.PackageName()] = true
-			injected = true
-
-		} else {
-			allReqok := true
-
-			for _, r := range p.Requires {
-
-				// Check if the requires is present is the selected map and
-				// skip the dependency if not selected.
-				if _, present := mapPkgs[r.PackageName()]; !present {
-					continue
-				}
-
-				if _, ok := pinject[r.PackageName()]; !ok {
-					allReqok = false
-					break
-				}
-			}
-
-			if allReqok {
-				ans = append(ans, p)
-				pinject[p.PackageName()] = true
-				injected = true
-
-			} else {
-				queue[p.PackageName()] = p
-			}
-
-		}
-
-		if injected {
-			// POST: check if the elements in queue
-			//       could be injected.
-
-			pkgs2remove := []string{}
-			for k, pr := range queue {
-
-				allReqok := true
-				for _, r := range pr.Requires {
-
-					// Check if the requires is present is the selected map and
-					// skip the dependency if not selected.
-					if _, present := mapPkgs[r.PackageName()]; !present {
-						continue
-					}
-
-					if _, ok := pinject[r.PackageName()]; !ok {
-						allReqok = false
-						break
-					}
-				}
-
-				if allReqok {
-					ans = append(ans, pr)
-					pinject[pr.PackageName()] = true
-					pkgs2remove = append(pkgs2remove, k)
-				}
-
-			}
-
-			for _, rm := range pkgs2remove {
-				delete(queue, rm)
-			}
-		}
-
-	} // end for
-
-	Debug(fmt.Sprintf("First sort iteration done in %d µs. Queue size is %d",
-		time.Now().Sub(start).Nanoseconds()/1e3, len(queue)))
-
-	if len(queue) > 0 {
-		// TODO: review with a more optimized logic
-
-		loopCyclesDetectorCounter := 0
-		lastQueueSize := 0
-		detectorExecuted := false
-
-		for len(queue) > 0 {
-			if len(queue) == lastQueueSize {
-				if loopCyclesDetectorCounter > 3 {
-					if detectorExecuted {
-						return fmt.Errorf(
-							"Unexpected error on sort queue of size %d",
-							len(queue))
-					}
-					detectorExecuted = true
-
-					err := c.depCycleDetector(&queue, &pinject, &mapPkgs)
-					if err != nil {
-						return err
-					}
-
-				} else {
-					loopCyclesDetectorCounter++
-				}
-			} else {
-				lastQueueSize = len(queue)
-				loopCyclesDetectorCounter = 0
-			}
-
-			pkgs2remove := []string{}
-			for k, p := range queue {
-
-				allReqok := true
-				for _, r := range p.Requires {
-
-					// Check if the requires is present is the selected map and
-					// skip the dependency if not selected.
-					if _, present := mapPkgs[r.PackageName()]; !present {
-						continue
-					}
-
-					if _, ok := pinject[r.PackageName()]; !ok {
-						// Check if there are dependency cycles.
-						// I prefer leave this check only here to reduce
-						// the impact of a wrong order.
-						rr, _ := queue[r.PackageName()]
-						if rr != nil && rr.RequirePackage(p) {
-							Warning(fmt.Sprintf(
-								"Found dependency cycle between %s and %s. I break cycle. Check the repo.",
-								p.HumanReadableString(), r.HumanReadableString()))
-							allReqok = true
-						} else {
-							Debug(fmt.Sprintf("[%s] The dependency %s has deps: %s",
-								p.HumanReadableString(), r.HumanReadableString(), r.Requires))
-							allReqok = false
-						}
-						break
-					} else {
-						Debug(fmt.Sprintf("[%s] Dependency %s already injected.", p.HumanReadableString(),
-							r.PackageName()))
-					}
-				}
-
-				if allReqok {
-					ans = append(ans, p)
-					pinject[p.PackageName()] = true
-					pkgs2remove = append(pkgs2remove, k)
-				}
-
-			}
-
-			for _, rm := range pkgs2remove {
-				delete(queue, rm)
-			}
-
-		}
-	}
-
-	*refarr = ans
-
-	return nil
-}
-
-func (c *RepoList) depCycleDetector(queueRef *map[string]*pkg.PackageThin,
-	pinjectRef *map[string]bool, mapPkgsRef *map[string]bool) error {
-
-	elems := []*pkg.PackageThin{}
-	queue := *queueRef
-	pinject := *pinjectRef
-	mapPkgs := *mapPkgsRef
-
-	// Convert map to list
-	for _, p := range queue {
-		elems = append(elems, p)
-	}
-
-	// Sort elements list
-	pkg.SortPackageThinList4Requires(&elems)
-
-	nelems := len(elems)
-	for idx, p := range elems {
-		stack := []*pkg.PackageThin{}
-		Debug(fmt.Sprintf(
-			"[%d of %d] Checking %s with %d requires...", idx+1, nelems, p.HumanReadableString(),
-			len(p.Requires)))
-
-		err := c.recursiveCheckDeps(p, &stack, queueRef, pinjectRef, mapPkgsRef)
-		if err != nil {
-			return err
-		}
-
-		// Check that all dependencies are availables.
-		for _, r := range p.Requires {
-
-			// Check if the requires is present is the selected map and
-			// skip the dependency if not selected.
-			if _, present := mapPkgs[r.PackageName()]; !present {
-				continue
-			}
-
-			_, injected := pinject[r.PackageName()]
-			_, inQueue := queue[r.PackageName()]
-
-			if !injected && !inQueue {
-				return fmt.Errorf("[%s] Found dependency not resolvable %s",
-					p.PackageName(), r.HumanReadableString())
-			}
-		}
-	}
-
-	return nil
-}
-
-func (c *RepoList) recursiveCheckDeps(p *pkg.PackageThin,
-	stackRef *[]*pkg.PackageThin, queueRef *map[string]*pkg.PackageThin,
-	pinjectRef *map[string]bool, mapPkgsRef *map[string]bool) error {
-
-	Debug(fmt.Sprintf("[%s] with stack %s and requires %d", p, *stackRef, len(p.Requires)))
-	if pkg.PackageThinIsInList(p, stackRef) {
-		Warning(fmt.Sprintf(
-			":ambulance: Found deps cycle for package %s: %s. Trying to break it. Please, fix specs or open an issue!!!",
-			p.PackageName(), *stackRef))
-
-		p.BreakCyclesOnRequires(stackRef)
-	}
-	*stackRef = append(*stackRef, p)
-	queue := *queueRef
-	pinject := *pinjectRef
-	mapPkgs := *mapPkgsRef
-
-	for _, r := range p.Requires {
-
-		// Check if the requires is present is the selected map and
-		// skip the dependency if not selected.
-		if _, present := mapPkgs[r.PackageName()]; !present {
-			continue
-		}
-
-		// The requires of the package doesn't contain the dependencies.
-		// I need to use the queue element.
-
-		rq, ok := queue[r.PackageName()]
-		if !ok {
-			// Check if the dependencies is already injected
-			_, injected := pinject[r.PackageName()]
-
-			if !injected {
-				return fmt.Errorf("[%s] Error on retrieve requires %s on queue",
-					p.HumanReadableString(), r.PackageName())
-			}
-			// POST: Ignoring this dependency
-			Debug(fmt.Sprintf("[%s] Dependency %s already injected. Ignoring.",
-				p.HumanReadableString(), r.HumanReadableString()))
-			continue
-		}
-
-		err := c.recursiveCheckDeps(rq, stackRef, queueRef, pinjectRef, mapPkgsRef)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-
-}
-
 func (c *RepoList) ListPkgsMissingByDeps(treePaths []string, withResolve bool) ([]*anise_pkg.DefaultPackage, error) {
-	ans := []*anise_pkg.DefaultPackage{}
-
 	list, err := c.ListPkgsMissing()
-	if err != nil {
+	if err != nil || len(list) == 0 || !withResolve {
 		return list, err
 	}
 
-	if len(list) == 0 {
-		// POST: Nothing to do
-		return ans, nil
-	}
-
-	// NOTE: At this level we don't need to resolve completely the dependencies
-	//       because the sort of the missing packages need to be just in a right order.
-	//       Missed dependencies from other tree could be ignored and skipped.
-
-	// Create a map of the packages
-	mMissings := make(map[string]*anise_pkg.DefaultPackage, 0)
-	// Create the package thin array
-	pthinarr := []*pkg.PackageThin{}
-
-	for idx, p := range list {
-		mMissings[p.HumanReadableString()] = list[idx]
-		pthinarr = append(pthinarr, p.ToPackageThin())
-	}
-
-	if withResolve {
-		err = c.sortPkgsThinArr4Availables(&pthinarr)
-		if err != nil {
-			return nil, err
+	rEngine := anise_render.NewRenderEngine(anise_config.AniseCfg)
+	templatesDirs := c.TemplatesDirs
+	if len(templatesDirs) == 0 {
+		templatesDirs = []string{"templates"}
+		for _, treePath := range treePaths {
+			templatesDirs = append(templatesDirs, filepath.Join(treePath, "templates"))
 		}
 	}
+	err = rEngine.LoadTemplates(templatesDirs)
+	if err != nil {
+		return nil, fmt.Errorf("error on load render templates: %w", err)
+	}
+	err = rEngine.LoadDefaultValues(c.DefaultValues)
+	if err != nil {
+		return nil, fmt.Errorf("error on load render default values: %w", err)
+	}
 
-	for idx := range pthinarr {
-		if p, present := mMissings[pthinarr[idx].HumanReadableString()]; present {
+	buildOpts := solver.NewBuildSolverOpts()
+	s := solver.NewBuildSolver(anise_config.AniseCfg, buildOpts)
+	s.SetForestGuard(c.ForestGuard)
+	s.SetRenderEngine(rEngine)
+
+	// The missing packages come from tree maps. Use a fixed order for
+	// the selectors passed to the solver.
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].HumanReadableString() < list[j].HumanReadableString()
+	})
+
+	plan, err := s.Resolve(&list)
+	if err != nil {
+		return nil, err
+	}
+
+	// Keep the runtime definitions of the missing packages in build plan order.
+	mMissings := make(map[string]*anise_pkg.DefaultPackage, len(list))
+	for _, p := range list {
+		mMissings[p.HumanReadableString()] = p
+	}
+
+	ans := []*anise_pkg.DefaultPackage{}
+	for _, art := range plan.Artifacts {
+		if p, present := mMissings[art.GetPackage().HumanReadableString()]; present {
 			ans = append(ans, p)
 		}
 	}
