@@ -87,7 +87,7 @@ func (b *BackendLocal) GetExtraMetadata(file string) (*artifact.ExtraMetadata, e
 	emetafile := filepath.Join(b.Path, file)
 	fd, err := os.Open(emetafile)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open " + emetafile)
+		return nil, fmt.Errorf("cannot open %s", emetafile)
 	}
 	defer fd.Close()
 
