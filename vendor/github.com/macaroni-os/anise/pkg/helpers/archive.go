@@ -11,9 +11,10 @@ import (
 
 	. "github.com/macaroni-os/anise/pkg/config"
 
-	"github.com/docker/docker/pkg/archive"
 	tarf "github.com/geaaru/tar-formers/pkg/executor"
 	tarf_specs "github.com/geaaru/tar-formers/pkg/specs"
+	"github.com/moby/go-archive"
+	"github.com/moby/go-archive/compression"
 )
 
 func Tar(src, dest string) error {
@@ -23,7 +24,7 @@ func Tar(src, dest string) error {
 	}
 	defer out.Close()
 
-	fs, err := archive.Tar(src, archive.Uncompressed)
+	fs, err := archive.Tar(src, compression.None)
 	if err != nil {
 		return err
 	}
@@ -75,16 +76,6 @@ func prepareTarformers(in io.Reader, modifier tarf.TarFileHandlerFunc,
 	return tarformers
 }
 
-func UntarProtectSpecCompress(dst string, protectedFiles []string,
-	modifier tarf.TarFileHandlerFunc, spec *tarf_specs.SpecFile,
-	compressStream io.Reader) error {
-
-	tarformers := prepareTarformers(compressStream,
-		modifier, spec, protectedFiles)
-
-	return tarformers.RunTask(spec, dst)
-}
-
 func UntarProtectSpec(src, dst string, protectedFiles []string, modifier tarf.TarFileHandlerFunc, spec *tarf_specs.SpecFile) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -95,9 +86,4 @@ func UntarProtectSpec(src, dst string, protectedFiles []string, modifier tarf.Ta
 	tarformers := prepareTarformers(in, modifier, spec, protectedFiles)
 
 	return tarformers.RunTask(spec, dst)
-}
-
-// Untar just a wrapper around the docker functions
-func Untar(src, dest string, sameOwner, overwriteDirPerms bool) error {
-	return UntarProtect(src, dest, sameOwner, overwriteDirPerms, []string{}, nil)
 }

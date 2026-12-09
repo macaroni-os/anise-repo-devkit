@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -213,6 +214,11 @@ func (t *TarFormers) RunTaskBridge(in, out *specs.SpecFile) error {
 
 func (t *TarFormers) HandlerTarBridgeFlow(
 	tarReader *tar.Reader, tarWriter *tar.Writer) error {
+	return t.handleTarBridgeFlow(tarReader, tarWriter, nil)
+}
+
+func (t *TarFormers) handleTarBridgeFlow(
+	tarReader *tar.Reader, tarWriter *tar.Writer, seen map[string]bool) error {
 	var ans error = nil
 
 	for {
@@ -267,20 +273,16 @@ func (t *TarFormers) HandlerTarBridgeFlow(
 			}
 		} else {
 
-			rename := t.Task.GetRename(name)
 			// Drop initial / for header name
-			if rename[0:1] == "/" {
-				name = rename[1:]
-			} else {
-				name = rename
+			name = strings.TrimPrefix(t.Task.GetRename(name), "/")
+			if name == "" {
+				continue
 			}
 			if linkName != "" {
-				rename = t.Task.GetRename(linkName)
-				// Drop initial /
-				if rename[0:1] == "/" {
-					linkName = rename[1:]
-				} else {
-					linkName = rename
+				// Drop initial / for linkName
+				linkName = strings.TrimPrefix(t.Task.GetRename(linkName), "/")
+				if linkName == "" {
+					return fmt.Errorf("empty hard link target after renaming %q", name)
 				}
 			}
 		}
@@ -334,6 +336,15 @@ func (t *TarFormers) HandlerTarBridgeFlow(
 			continue
 		}
 
+		if seen != nil {
+			key := path.Clean(name)
+			if seen[key] {
+				t.Logger.Debug(fmt.Sprintf("File %s already written by bridge.", name))
+				continue
+			}
+			seen[key] = true
+		}
+
 		t.Logger.Debug(fmt.Sprintf("Processing file %s -> %s of type %d",
 			header.Name, name, header.Typeflag))
 
@@ -376,8 +387,8 @@ func (t *TarFormers) HandlerTarBridgeFlow(
 			}
 			if nb != header.Size {
 				return fmt.Errorf(
-					"For file %s written %s instead of %s bytes.",
-					nb, header.Size)
+					"For file %s written %d instead of %d bytes.",
+					name, nb, header.Size)
 			}
 
 			if t.Task.Summary {

@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/docker/docker/pkg/system"
+	"github.com/containerd/continuity/sysx"
 	"github.com/google/renameio"
 	copy "github.com/otiai10/copy"
 	"github.com/pkg/errors"
@@ -55,6 +55,55 @@ func Move(src, dst string) error {
 	return t.CloseAtomicallyReplace()
 }
 
+// ResolvePathInRoot resolves symlinks relative to root, treating root as /.
+// The returned path describes the lookup at that moment. It can change if the filesystem is modified.
+func ResolvePathInRoot(root, path string) (string, error) {
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer rootFS.Close()
+
+	const maxSymlinks = 40
+	const separator = string(filepath.Separator)
+	resolved := "."
+	for links := 0; path != ""; {
+		var component string
+		component, path, _ = strings.Cut(path, separator)
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+
+		next := filepath.Join(resolved, component)
+		info, err := rootFS.Lstat(next)
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if info == nil || info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		if links == maxSymlinks {
+			return "", &os.PathError{Op: "resolve", Path: filepath.Join(root, next), Err: syscall.ELOOP}
+		}
+		links++
+
+		destination, err := rootFS.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(destination) {
+			resolved = "."
+		}
+		path = destination + separator + path
+	}
+	return filepath.Join(root, resolved), nil
+}
+
 func OrderFiles(target string, files []string) ([]string, []string, []string) {
 	var newFiles []string
 	var notPresent []string
@@ -85,22 +134,6 @@ func OrderFiles(target string, files []string) ([]string, []string, []string) {
 	})
 
 	return newFiles, dirs, notPresent
-}
-
-func ListDir(dir string) ([]string, error) {
-	content := []string{}
-
-	err := filepath.Walk(dir,
-		func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			content = append(content, path)
-
-			return nil
-		})
-
-	return content, err
 }
 
 // DirectoryIsEmpty Checks wether the directory is empty or not
@@ -199,13 +232,16 @@ func CopyFile(src, dst string) (err error) {
 }
 
 func copyXattr(srcPath, dstPath, attr string) error {
-	data, err := system.Lgetxattr(srcPath, attr)
+	data, err := sysx.LGetxattr(srcPath, attr)
+	if errors.Is(err, sysx.ENODATA) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("read extended attribute %q on %q: %w", attr, srcPath, err)
 	}
 	if data != nil {
-		if err := system.Lsetxattr(dstPath, attr, data, 0); err != nil {
-			return err
+		if err := sysx.LSetxattr(dstPath, attr, data, 0); err != nil {
+			return fmt.Errorf("set extended attribute %q on %q: %w", attr, dstPath, err)
 		}
 	}
 	return nil

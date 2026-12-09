@@ -79,18 +79,28 @@ func (p *PackageArtifact) ToPackageThin(withDeps bool,
 	// In order to calculate the sha256 used for the images
 	// I create a PackageThin based on type of the PackageArtifact
 
-	if p.CompileSpec != nil && p.CompileSpec.IsVirtual() {
-		return p.Runtime.ToPackageThin(), nil
+	defPackage := p.GetPackage()
+	if defPackage == nil {
+		return nil, fmt.Errorf("invalid package artifact for ToPackageThin")
 	}
 
 	pthin := pkg.NewPackageThin(
-		p.GetPackage().GetName(),
-		p.GetPackage().GetCategory(),
-		p.GetPackage().GetVersion(),
+		defPackage.GetName(),
+		defPackage.GetCategory(),
+		defPackage.GetVersion(),
 		[]*pkg.PackageThin{}, []*pkg.PackageThin{},
 	)
 
-	pthin.UseFlags = p.GetPackage().GetUses()
+	pthin.UseFlags = defPackage.GetUses()
+
+	if p.CompileSpec != nil && p.CompileSpec.IsVirtual() {
+		if p.Runtime == nil {
+			// POST: This happens on build phase because BuildSolver
+			//       setup the artifact without Runtime definition
+			return pthin, nil
+		}
+		return p.Runtime.ToPackageThin(), nil
+	}
 
 	buildPackage := p.CompileSpec.Package
 
@@ -428,35 +438,6 @@ func (a *PackageArtifact) GetFileName() string {
 	return path.Base(a.Path)
 }
 
-// CreateArtifactForFile creates a new artifact from the given file
-func CreateArtifactForFile(s string, opts ...func(*PackageArtifact)) (*PackageArtifact, error) {
-	if _, err := os.Stat(s); os.IsNotExist(err) {
-		return nil, errors.Wrap(err, "artifact path doesn't exist")
-	}
-	fileName := path.Base(s)
-	archive, err := AniseCfg.GetSystem().TempDir("archive")
-	if err != nil {
-		return nil, errors.Wrap(err, "error met while creating tempdir for "+s)
-	}
-	defer os.RemoveAll(archive) // clean up
-	dst := filepath.Join(archive, fileName)
-	if err := fileHelper.CopyFile(s, dst); err != nil {
-		return nil, errors.Wrapf(err, "error while copying %s to %s", s, dst)
-	}
-
-	artifact, err := AniseCfg.GetSystem().TempDir("artifact")
-	if err != nil {
-		return nil, errors.Wrap(err, "error met while creating tempdir for "+s)
-	}
-	a := &PackageArtifact{Path: filepath.Join(artifact, fileName)}
-
-	for _, o := range opts {
-		o(a)
-	}
-
-	return a, a.Compress(archive, 1)
-}
-
 // Compress is responsible to archive and compress to the artifact Path.
 // It accepts a source path, which is the content to be archived/compressed
 // and a concurrency parameter.
@@ -682,7 +663,6 @@ func (a *PackageArtifact) GetProtectFiles() []string {
 				annotationDir = dir
 			}
 		}
-		// TODO: check if skip this if we have a.CompileSpec nil
 
 		cp := NewConfigProtect(annotationDir)
 		cp.Map(a.Files)
@@ -726,7 +706,10 @@ func (a *PackageArtifact) Unpack(dst string, enableSubsets bool) error {
 		tarformers.SetReader(topts.FileReader)
 	}
 
-	tarformers.SetFileHandler(tarModifierWrapperFunc)
+	// Tar-formers invokes the handler for every file when no triggers are set.
+	if len(protectedFiles) > 0 {
+		tarformers.SetFileHandler(tarModifierWrapperFunc)
+	}
 
 	err = tarformers.RunTask(spec, dst)
 	if err != nil {

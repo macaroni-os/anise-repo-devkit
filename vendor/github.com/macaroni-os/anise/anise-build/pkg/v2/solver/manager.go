@@ -6,11 +6,14 @@ package solver
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/macaroni-os/anise/anise-build/pkg/v2/backend"
 	cfg "github.com/macaroni-os/anise/pkg/config"
 	fhelpers "github.com/macaroni-os/anise/pkg/helpers/file"
 	. "github.com/macaroni-os/anise/pkg/logger"
+	pkg "github.com/macaroni-os/anise/pkg/package"
 	"github.com/macaroni-os/anise/pkg/v2/compiler/types/artifact"
 	"github.com/macaroni-os/anise/pkg/v2/compiler/types/options"
 	"github.com/macaroni-os/anise/pkg/v2/render"
@@ -23,12 +26,14 @@ type BuildManager struct {
 	Config *cfg.AniseConfig
 
 	Solver BuilderSolver
+	Opts   *BuildSolverOpts
 }
 
 func NewBuildManager(c *cfg.AniseConfig) *BuildManager {
 	return &BuildManager{
 		Config: c,
 		Solver: nil,
+		Opts:   nil,
 	}
 }
 
@@ -38,11 +43,11 @@ func (bm *BuildManager) GetSolver() BuilderSolver    { return bm.Solver }
 func (bm *BuildManager) PrepareSolver(stype string,
 	opts *BuildSolverOpts,
 	tpaths []string,
-	templatesDirs []string,
-	renderValues []string) error {
+	templatesDirs, renderValues, renderDefaults []string) error {
 
 	s := NewBuildSolverImplementation(stype, bm.Config, opts)
 	bm.Solver = *s
+	bm.Opts = opts
 
 	// Load the index file
 	forestGuard := tree.NewForestGuard(bm.Config)
@@ -61,9 +66,14 @@ func (bm *BuildManager) PrepareSolver(stype string,
 		return fmt.Errorf("fail to load render templates dirs: %s", err.Error())
 	}
 
-	err = rEngine.LoadDefaultValues(renderValues)
+	err = rEngine.LoadDefaultValues(renderDefaults)
 	if err != nil {
 		return fmt.Errorf("fail to load render default values: %s", err.Error())
+	}
+
+	err = rEngine.LoadValues(renderValues)
+	if err != nil {
+		return fmt.Errorf("fail to load render values: %s", err.Error())
 	}
 
 	bm.Solver.SetRenderEngine(rEngine)
@@ -71,16 +81,79 @@ func (bm *BuildManager) PrepareSolver(stype string,
 	return nil
 }
 
-func (bm *BuildManager) BuildPretend(selectors []string) (*artifact.ArtifactsPack, error) {
-	ans := artifact.NewArtifactsPack()
-	apMap := artifact.NewArtifactsMap()
+// resolveSelectors resolves the selectors strings in DefaultPackage objects.
+func (bm *BuildManager) resolveSelectors(selectors []string) ([]*pkg.DefaultPackage, error) {
+	ans := []*pkg.DefaultPackage{}
 
 	for _, selector := range selectors {
-		// Resolve the selector string in DefaultPackage object
 		pkgSelector, err := bm.Solver.GetForestGuard().ResolveSelector(selector)
 		if err != nil {
 			return ans, err
 		}
+		ans = append(ans, pkgSelector)
+	}
+
+	return ans, nil
+}
+
+// getFirstTreePackages returns all the packages and versions available
+// in the first tree. The packages of the other trees are ignored.
+func (bm *BuildManager) getFirstTreePackages() ([]*pkg.DefaultPackage, error) {
+	ans := []*pkg.DefaultPackage{}
+
+	trees := bm.Solver.GetForestGuard().GetTrees()
+	if len(trees) == 0 {
+		return ans, fmt.Errorf("no trees available")
+	}
+
+	// Sort the packages to have always the same order.
+	names := []string{}
+	for name := range trees[0].Map {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		cat, pname, _ := strings.Cut(name, "/")
+		for _, v := range trees[0].Map[name] {
+			// Using the exact version of the first tree.
+			ans = append(ans, &pkg.DefaultPackage{
+				Name:     pname,
+				Category: cat,
+				Version:  v.Version,
+				Uri:      make([]string, 0),
+			})
+		}
+	}
+
+	return ans, nil
+}
+
+func (bm *BuildManager) BuildPretend(selectors []string) (*artifact.ArtifactsPack, error) {
+	pkgs, err := bm.resolveSelectors(selectors)
+	if err != nil {
+		return artifact.NewArtifactsPack(), err
+	}
+
+	return bm.BuildPretendPackages(pkgs)
+}
+
+// BuildPretendAll returns the packages to build for all
+// the packages of the first tree.
+func (bm *BuildManager) BuildPretendAll() (*artifact.ArtifactsPack, error) {
+	pkgs, err := bm.getFirstTreePackages()
+	if err != nil {
+		return artifact.NewArtifactsPack(), err
+	}
+
+	return bm.BuildPretendPackages(pkgs)
+}
+
+func (bm *BuildManager) BuildPretendPackages(pkgs []*pkg.DefaultPackage) (*artifact.ArtifactsPack, error) {
+	ans := artifact.NewArtifactsPack()
+	apMap := artifact.NewArtifactsMap()
+
+	for _, pkgSelector := range pkgs {
 
 		// Retrieve the packages selected and their dependencies
 		singlePack, err := bm.Solver.ResolvePackage(pkgSelector)
@@ -90,6 +163,11 @@ func (bm *BuildManager) BuildPretend(selectors []string) (*artifact.ArtifactsPac
 
 		// Add only packages not yet injected
 		for _, part := range singlePack.Artifacts {
+			if bm.isOnlyDeps() && part.GetPackage().AtomMatches(pkgSelector) {
+				// POST: Skipping the target package.
+				continue
+			}
+
 			_, missed := apMap.MatchVersion(part)
 			if missed != nil {
 				apMap.Add(part)
@@ -107,6 +185,32 @@ func (bm *BuildManager) Build(
 	destination string,
 	opts *options.Compiler) (*artifact.ArtifactsPack, error) {
 
+	pkgs, err := bm.resolveSelectors(selectors)
+	if err != nil {
+		return artifact.NewArtifactsPack(), err
+	}
+
+	return bm.BuildPackages(pkgs, destination, opts)
+}
+
+// BuildAll builds all the packages of the first tree.
+func (bm *BuildManager) BuildAll(
+	destination string,
+	opts *options.Compiler) (*artifact.ArtifactsPack, error) {
+
+	pkgs, err := bm.getFirstTreePackages()
+	if err != nil {
+		return artifact.NewArtifactsPack(), err
+	}
+
+	return bm.BuildPackages(pkgs, destination, opts)
+}
+
+func (bm *BuildManager) BuildPackages(
+	pkgs []*pkg.DefaultPackage,
+	destination string,
+	opts *options.Compiler) (*artifact.ArtifactsPack, error) {
+
 	ans := artifact.NewArtifactsPack()
 	tasksMap := make(map[string]*PackageTask, 0)
 	tasksKeys := []string{}
@@ -118,14 +222,7 @@ func (bm *BuildManager) Build(
 
 	// Retrieve the packages candidates for build (without deps) from
 	// selectors
-	for _, selector := range selectors {
-		// Resolve the selector string in DefaultPackage object
-		pkgSelector, err := bm.Solver.GetForestGuard().ResolveSelector(
-			selector,
-		)
-		if err != nil {
-			return ans, err
-		}
+	for _, pkgSelector := range pkgs {
 
 		InfoC(Bold(fmt.Sprintf(":eyes: Resolving selector...               %s",
 			pkgSelector.HumanReadableString())))
@@ -200,6 +297,11 @@ func (bm *BuildManager) Build(
 
 		// Load solution artefacts on ans if not already elaborated
 		for _, p := range ptask.Solution.Artifacts {
+			if bm.isOnlyDeps() && ptask.Artifact.GetPackage().AtomMatches(p.GetPackage()) {
+				// POST: Skipping the target package.
+				continue
+			}
+
 			elabp, _ := elaboratedPkgsMap.MatchVersion(p)
 			if elabp == nil {
 				ans.Artifacts = append(ans.Artifacts, p)
@@ -244,6 +346,13 @@ func (bm *BuildManager) buildPackageTask(
 			continue
 		}
 
+		if bm.isOnlyDeps() && ptask.Artifact.GetPackage().AtomMatches(p.GetPackage()) {
+			// POST: With onlydeps the target package is not built.
+			DebugC(fmt.Sprintf(":construction: Skipping target package %s.",
+				p.GetPackage().HumanReadableString()))
+			continue
+		}
+
 		generatePackage := !opts.PackageTargetOnly
 		if !generatePackage {
 			// Set a true for final target package
@@ -261,4 +370,8 @@ func (bm *BuildManager) buildPackageTask(
 	}
 
 	return nil
+}
+
+func (bm *BuildManager) isOnlyDeps() bool {
+	return bm.Opts != nil && bm.Opts.OnlyDeps
 }
