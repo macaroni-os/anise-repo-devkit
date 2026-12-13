@@ -16,13 +16,13 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
 
-      - name: Checkout code
-        uses: actions/checkout@v3
-
       - name: Get Golang Version
         id: goversion
         run: |
           echo "GOVERSION=$(go env GOVERSION)" >> $GITHUB_ENV
+
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       #- name: Install deps
       #  run: |
